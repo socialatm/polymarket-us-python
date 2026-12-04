@@ -1,4 +1,4 @@
-"""Public MMA endpoints example (matches https://polymarket.us/sports/mma)."""
+"""Public MMA endpoints example (matches https://polymarket.us/sports/ufc)."""
 
 from typing import Any
 
