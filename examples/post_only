@@ -1,0 +1,116 @@
+import os
+import time
+import uuid
+from datetime import datetime, timezone
+from polymarket_us import PolymarketUS, APIError
+
+# 1. Initialize the Polymarket US client (automatically handles Ed25519 request signing)
+client = PolymarketUS(
+    key_id=os.environ["POLYMARKET_KEY_ID"],        # UUID from polymarket.us/developer
+    secret_key=os.environ["POLYMARKET_SECRET_KEY"],  # Base64-encoded Ed25519 private key
+)
+
+
+def compute_gtd_expiration_ms(catalyst_dt_utc: datetime, buffer_minutes: int = 30) -> int:
+    """
+    Computes a whole Unix millisecond timestamp before a UFC catalyst (e.g., weigh-ins).
+    Polymarket US requires whole integer milliseconds (fractional values return HTTP 400).
+    """
+    now_ms = int(time.time() * 1000)
+    target_ms = int((catalyst_dt_utc.timestamp() - (buffer_minutes * 60)) * 1000)
+
+    if target_ms <= now_ms:
+        raise ValueError("Target catalyst window has already passed.")
+
+    return target_ms
+
+
+def place_post_only_gtd_order(
+    market_slug: str,
+    limit_price: str,
+    quantity: float,
+    expiration_ms: int,
+):
+    """
+    Submits a maker-only GTD limit order on Polymarket US.
+    Catches POST_ONLY_WOULD_CROSS rejections cleanly if the order would cross the spread.
+    """
+    # Generate a unique Idempotency-Key per placement intent (reuse only on network retries)
+    idempotency_key = str(uuid.uuid4())
+
+    payload = {
+        "marketSlug": market_slug,
+        "intent": "ORDER_INTENT_BUY_LONG",
+        "type": "ORDER_TYPE_LIMIT",
+        "price": {
+            "value": limit_price,  # Must be between 0.01 and 0.99 on the market's tick size
+            "currency": "USD",
+        },
+        "quantity": quantity,
+        "tif": "TIME_IN_FORCE_GOOD_TILL_DATE",
+        "expirationTimeMs": expiration_ms,
+        "postOnly": True,
+        "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        "idempotencyKey": idempotency_key,
+    }
+
+    try:
+        order = client.orders.create(payload)
+        print(f"Order accepted | ID: {order['id']} | State: {order['state']}")
+        return order
+
+    except APIError as e:
+        err_text = str(e)
+        if "POST_ONLY_WOULD_CROSS" in err_text:
+            print(
+                f"Post-only rejected at ${limit_price}: order would cross the best ask. "
+                "Re-fetch top-of-book and step down 1 tick."
+            )
+            return None
+        raise
+
+
+def modify_gtd_order(order_id: str, new_price: str, quantity: float, expiration_ms: int):
+    """
+    Modifies an existing resting order in place on Polymarket US.
+    Note: You must re-specify time in force and GTD expiration on every modify call.
+    """
+    modified = client.orders.modify(
+        order_id,
+        {
+            "price": {"value": new_price, "currency": "USD"},
+            "quantity": quantity,
+            "tif": "TIME_IN_FORCE_GOOD_TILL_DATE",
+            "goodTillTimeMs": expiration_ms,
+            "postOnly": True,
+        },
+    )
+    print(f"Modify submitted for order {order_id}: {modified}")
+    return modified
+
+
+if __name__ == "__main__":
+    # 1. Discover active UFC market slugs
+    markets_resp = client.markets.list({"active": True, "closed": False, "limit": 10})
+    for m in markets_resp.get("markets", []):
+        if "ufc" in m.get("slug", "").lower():
+            print(m["slug"], "-", m.get("question"))
+
+    # 2. Set expiration 30 minutes before Friday official weigh-ins (e.g., 16:00 UTC / 11:00 AM ET)
+    weigh_in_utc = datetime(2026, 12, 11, 16, 0, 0, tzinfo=timezone.utc)
+    exp_ms = compute_gtd_expiration_ms(weigh_in_utc, buffer_minutes=30)
+
+    # 3. Place a passive maker bid for 50 contracts at $0.54
+    UFC_MARKET_SLUG = "ufc-fight-night-example-fighter-a"
+    order = place_post_only_gtd_order(
+        market_slug=UFC_MARKET_SLUG,
+        limit_price="0.54",
+        quantity=50,
+        expiration_ms=exp_ms,
+    )
+
+    # 4. Check status or cancel a specific market's open orders if needed
+    if order:
+        status = client.orders.retrieve(order["id"])
+        print("Current state:", status.get("state"), "| Filled:", status.get("cumQuantity"))
+        
