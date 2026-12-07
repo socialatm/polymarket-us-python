@@ -1,8 +1,11 @@
 """Tests for the PolymarketUS client."""
 
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
 import pytest
 
-from polymarket_us import PolymarketUS
+from polymarket_us import AsyncPolymarketUS, PolymarketUS
 
 
 class TestClientInitialization:
@@ -116,3 +119,55 @@ class TestResourceAccessors:
     def test_has_ws_factory(self, client: PolymarketUS) -> None:
         """Should have WebSocket factory."""
         assert client.ws is not None
+
+
+class TestCustomRequestHeaders:
+    """Tests for custom per-request headers (e.g., Idempotency-Key)."""
+
+    TEST_SECRET_KEY = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A="
+
+    @patch.object(httpx.Client, "request")
+    def test_sync_post_forwards_custom_headers(self, mock_request: MagicMock) -> None:
+        """Should forward custom headers while preserving auth headers."""
+        mock_response = MagicMock()
+        mock_response.is_success = True
+        mock_response.text = '{"id": "order-1"}'
+        mock_response.json.return_value = {"id": "order-1"}
+        mock_request.return_value = mock_response
+
+        client = PolymarketUS(key_id="test-key-id", secret_key=self.TEST_SECRET_KEY)
+        client.post(
+            "/v2/orders",
+            body={"marketSlug": "ufc-test"},
+            headers={"Idempotency-Key": "idem-123"},
+            authenticated=True,
+        )
+
+        sent_headers = mock_request.call_args.kwargs["headers"]
+        assert sent_headers["Idempotency-Key"] == "idem-123"
+        assert sent_headers["X-PM-Access-Key"] == "test-key-id"
+        assert "X-PM-Signature" in sent_headers
+
+    @patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock)
+    async def test_async_post_forwards_custom_headers(self, mock_request: AsyncMock) -> None:
+        """Should forward custom headers on async requests while preserving auth headers."""
+        mock_response = MagicMock()
+        mock_response.is_success = True
+        mock_response.text = '{"id": "order-1"}'
+        mock_response.json.return_value = {"id": "order-1"}
+        mock_request.return_value = mock_response
+
+        async with AsyncPolymarketUS(
+            key_id="test-key-id", secret_key=self.TEST_SECRET_KEY
+        ) as client:
+            await client.post(
+                "/v2/orders",
+                body={"marketSlug": "ufc-test"},
+                headers={"Idempotency-Key": "idem-456"},
+                authenticated=True,
+            )
+
+        sent_headers = mock_request.call_args.kwargs["headers"]
+        assert sent_headers["Idempotency-Key"] == "idem-456"
+        assert sent_headers["X-PM-Access-Key"] == "test-key-id"
+        assert "X-PM-Signature" in sent_headers

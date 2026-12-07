@@ -105,10 +105,13 @@ class PolymarketUS:
         path: str,
         *,
         query: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         authenticated: bool = False,
     ) -> Any:
         """Make a GET request."""
-        return self._request("GET", path, query=query, authenticated=authenticated)
+        return self._request(
+            "GET", path, query=query, headers=headers, authenticated=authenticated
+        )
 
     def post(
         self,
@@ -116,20 +119,26 @@ class PolymarketUS:
         *,
         query: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         authenticated: bool = False,
     ) -> Any:
         """Make a POST request."""
-        return self._request("POST", path, query=query, body=body, authenticated=authenticated)
+        return self._request(
+            "POST", path, query=query, body=body, headers=headers, authenticated=authenticated
+        )
 
     def delete(
         self,
         path: str,
         *,
         query: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         authenticated: bool = False,
     ) -> Any:
         """Make a DELETE request."""
-        return self._request("DELETE", path, query=query, authenticated=authenticated)
+        return self._request(
+            "DELETE", path, query=query, headers=headers, authenticated=authenticated
+        )
 
     def _request(
         self,
@@ -138,6 +147,7 @@ class PolymarketUS:
         *,
         query: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         authenticated: bool = False,
     ) -> Any:
         """Make an HTTP request, retrying idempotent requests on transient errors."""
@@ -158,18 +168,20 @@ class PolymarketUS:
             "User-Agent": self._user_agent,
             CORRELATION_ID_HEADER: correlation_id,
         }
+        if headers:
+            base_headers.update(headers)
 
         attempt = 0
         while True:
-            headers = dict(base_headers)
+            request_headers = dict(base_headers)
             if authenticated:
-                headers.update(
+                request_headers.update(
                     create_auth_headers(self.key_id, self.secret_key, method, path)  # type: ignore[arg-type]
                 )
 
             try:
                 response = self._http.request(
-                    method, url, params=params, json=body, headers=headers
+                    method, url, params=params, json=body, headers=request_headers
                 )
             except httpx.TimeoutException as e:
                 if _retry.can_retry_method(method) and attempt < self.max_retries:

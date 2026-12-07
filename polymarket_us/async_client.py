@@ -93,10 +93,13 @@ class AsyncPolymarketUS:
         path: str,
         *,
         query: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         authenticated: bool = False,
     ) -> Any:
         """Make a GET request."""
-        return await self._request("GET", path, query=query, authenticated=authenticated)
+        return await self._request(
+            "GET", path, query=query, headers=headers, authenticated=authenticated
+        )
 
     async def post(
         self,
@@ -104,11 +107,12 @@ class AsyncPolymarketUS:
         *,
         query: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         authenticated: bool = False,
     ) -> Any:
         """Make a POST request."""
         return await self._request(
-            "POST", path, query=query, body=body, authenticated=authenticated
+            "POST", path, query=query, body=body, headers=headers, authenticated=authenticated
         )
 
     async def delete(
@@ -116,10 +120,13 @@ class AsyncPolymarketUS:
         path: str,
         *,
         query: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         authenticated: bool = False,
     ) -> Any:
         """Make a DELETE request."""
-        return await self._request("DELETE", path, query=query, authenticated=authenticated)
+        return await self._request(
+            "DELETE", path, query=query, headers=headers, authenticated=authenticated
+        )
 
     async def _request(
         self,
@@ -128,6 +135,7 @@ class AsyncPolymarketUS:
         *,
         query: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         authenticated: bool = False,
     ) -> Any:
         """Make an HTTP request, retrying idempotent requests on transient errors."""
@@ -148,18 +156,20 @@ class AsyncPolymarketUS:
             "User-Agent": self._user_agent,
             CORRELATION_ID_HEADER: correlation_id,
         }
+        if headers:
+            base_headers.update(headers)
 
         attempt = 0
         while True:
-            headers = dict(base_headers)
+            request_headers = dict(base_headers)
             if authenticated:
-                headers.update(
+                request_headers.update(
                     create_auth_headers(self.key_id, self.secret_key, method, path)  # type: ignore[arg-type]
                 )
 
             try:
                 response = await self._http.request(
-                    method, url, params=params, json=body, headers=headers
+                    method, url, params=params, json=body, headers=request_headers
                 )
             except httpx.TimeoutException as e:
                 if _retry.can_retry_method(method) and attempt < self.max_retries:
