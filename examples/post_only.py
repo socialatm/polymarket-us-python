@@ -1,11 +1,12 @@
 """Post-only GTD limit order example using Polymarket US Orders v2."""
 
+import argparse
 import json
 import os
 import time
 import uuid
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Any, Literal
 
 from polymarket_us import APIError, BadRequestError, NotFoundError, PolymarketUS
@@ -70,6 +71,85 @@ def to_yes_book_order(
 
     yes_price = (Decimal("1") - price).quantize(price)
     return "ASK", str(yes_price)
+
+
+def get_best_post_only_price(
+    client: PolymarketUS,
+    market_slug: str,
+    is_yes_side: bool,
+    max_fighter_price: str | None = None,
+    *,
+    improve_by_one_tick: bool = True,
+    tick_size: str = "0.01",
+) -> dict[str, Any]:
+    """Compute the best non-crossing (post-only) YES-book `(side, price)` from live BBO.
+
+    - `improve_by_one_tick=True`: steps 1 tick inside the spread when the spread is >= 2 ticks,
+      otherwise joins top-of-book without crossing.
+    - `improve_by_one_tick=False`: joins the current top-of-book.
+    - If `max_fighter_price` is provided, never exceeds that price for the target fighter.
+    """
+    tick = Decimal(tick_size)
+    min_px = tick
+    max_px = Decimal("1") - tick
+    cap = Decimal(max_fighter_price) if max_fighter_price is not None else None
+
+    bbo = client.markets.bbo(market_slug)["marketData"]
+    best_bid_obj = bbo.get("bestBid")
+    best_ask_obj = bbo.get("bestAsk")
+    best_bid = Decimal(best_bid_obj["value"]) if best_bid_obj and best_bid_obj.get("value") else None
+    best_ask = Decimal(best_ask_obj["value"]) if best_ask_obj and best_ask_obj.get("value") else None
+
+    side: Literal["BID", "ASK"]
+    if is_yes_side:
+        side = "BID"
+        if best_bid is not None:
+            candidate = best_bid + tick if improve_by_one_tick else best_bid
+        elif cap is not None:
+            candidate = cap
+        elif best_ask is not None:
+            candidate = best_ask - tick
+        else:
+            raise ValueError("Order book is empty and no max_fighter_price was provided.")
+        if best_ask is not None:
+            candidate = min(candidate, best_ask - tick)
+        if cap is not None:
+            candidate = min(candidate, cap)
+        candidate = candidate.quantize(tick, rounding=ROUND_DOWN)
+        if candidate < min_px or candidate > max_px:
+            raise ValueError(
+                f"No valid non-crossing post-only BID (best_bid={best_bid}, best_ask={best_ask}, cap={cap})."
+            )
+        effective_fighter_price = candidate
+    else:
+        side = "ASK"
+        yes_floor = (Decimal("1") - cap) if cap is not None else None
+        if best_ask is not None:
+            candidate = best_ask - tick if improve_by_one_tick else best_ask
+        elif yes_floor is not None:
+            candidate = yes_floor
+        elif best_bid is not None:
+            candidate = best_bid + tick
+        else:
+            raise ValueError("Order book is empty and no max_fighter_price was provided.")
+        if best_bid is not None:
+            candidate = max(candidate, best_bid + tick)
+        if yes_floor is not None:
+            candidate = max(candidate, yes_floor)
+        candidate = candidate.quantize(tick, rounding=ROUND_UP)
+        if candidate < min_px or candidate > max_px:
+            raise ValueError(
+                f"No valid non-crossing post-only ASK (best_bid={best_bid}, best_ask={best_ask}, cap={cap})."
+            )
+        effective_fighter_price = (Decimal("1") - candidate).quantize(tick)
+
+    return {
+        "side": side,
+        "yes_limit_price": str(candidate),
+        "fighter_price": str(effective_fighter_price),
+        "best_bid": str(best_bid) if best_bid is not None else None,
+        "best_ask": str(best_ask) if best_ask is not None else None,
+    }
 
 
 def compute_gtd_expiration_ms(catalyst_dt_utc: datetime, buffer_minutes: int = 30) -> int:
@@ -213,42 +293,111 @@ def retrieve_order(
     raise AssertionError("unreachable")
 
 
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments (falling back to environment variables where set)."""
+    parser = argparse.ArgumentParser(
+        description="Place a post-only GTD limit order on Polymarket US (Orders v2)."
+    )
+    parser.add_argument(
+        "--fighter",
+        default=os.environ.get("UFC_FIGHTER_NAME", "Charles Oliveira"),
+        help="Fighter name to look up in /v2/sports/mma/events (default: Charles Oliveira).",
+    )
+    parser.add_argument(
+        "--qty",
+        default="5",
+        help="Order quantity in contracts (default: 5).",
+    )
+    parser.add_argument(
+        "--max-price",
+        default=os.environ.get("UFC_MAX_PRICE"),
+        help="Optional max price cap for the fighter, e.g. 0.55 (default: none, follow BBO).",
+    )
+    parser.add_argument(
+        "--join",
+        action="store_true",
+        help="Join current best bid/ask instead of improving by 1 tick inside the spread.",
+    )
+    parser.add_argument(
+        "--tick-size",
+        default="0.01",
+        help="Market tick size (default: 0.01).",
+    )
+    parser.add_argument(
+        "--catalyst-utc",
+        default="2026-12-11T16:00:00Z",
+        help="Catalyst timestamp in ISO-8601 UTC (default: 2026-12-11T16:00:00Z).",
+    )
+    parser.add_argument(
+        "--buffer-minutes",
+        type=int,
+        default=30,
+        help="Minutes before catalyst when the GTD order expires (default: 30).",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Submit a live order (default is dry-run unless --live or UFC_DRY_RUN=0).",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
     """Look up a fighter's MMA market and submit a post-only GTD limit order via Orders v2."""
-    fighter_name = os.environ.get("UFC_FIGHTER_NAME", "Charles Oliveira")
-    desired_fighter_price = "0.01"
+    args = parse_args()
+    env_live = os.environ.get("UFC_DRY_RUN", "1").lower() in {"0", "false", "no"}
+    dry_run = not (args.live or env_live)
+    improve_by_one_tick = not args.join
+    catalyst_dt = datetime.fromisoformat(args.catalyst_utc.replace("Z", "+00:00"))
+    if catalyst_dt.tzinfo is None:
+        catalyst_dt = catalyst_dt.replace(tzinfo=timezone.utc)
 
     with PolymarketUS(
-        key_id=os.environ["POLYMARKET_KEY_ID"],  # UUID from polymarket.us/developer
-        secret_key=os.environ["POLYMARKET_SECRET_KEY"],  # Base64-encoded Ed25519 private key
+        key_id=os.environ.get("POLYMARKET_KEY_ID"),  # UUID from polymarket.us/developer
+        secret_key=os.environ.get("POLYMARKET_SECRET_KEY"),  # Base64-encoded Ed25519 private key
     ) as client:
         # 1. Look up the fighter's active fight market slug and YES/NO side
-        match = find_fighter_market(client, fighter_name)
+        match = find_fighter_market(client, args.fighter)
         if not match:
-            raise LookupError(f"No active MMA market found for fighter matching {fighter_name!r}.")
+            raise LookupError(f"No active MMA market found for fighter matching {args.fighter!r}.")
 
-        side, yes_limit_price = to_yes_book_order(
-            fighter_limit_price=desired_fighter_price,
-            is_yes_side=match["is_yes_side"],
-        )
-        print(
-            f"Matched: {match['event_title']} | Fighter: {match['fighter']} | "
-            f"Slug: {match['market_slug']} | YES-book: {side} @ ${yes_limit_price}"
-        )
+        # 2. Set expiration before catalyst (e.g., Friday official weigh-ins)
+        exp_ms = compute_gtd_expiration_ms(catalyst_dt, buffer_minutes=args.buffer_minutes)
 
-        # 2. Set expiration 30 minutes before Friday official weigh-ins (16:00 UTC / 11:00 AM ET)
-        weigh_in_utc = datetime(2026, 12, 11, 16, 0, 0, tzinfo=timezone.utc)
-        exp_ms = compute_gtd_expiration_ms(weigh_in_utc, buffer_minutes=30)
+        # 3. Compute the best passive (post-only) price from live BBO, retrying if the book moves
+        order: dict[str, Any] | None = None
+        cap_label = f"${args.max_price}" if args.max_price is not None else "none"
+        for attempt in range(1, 4):
+            pricing = get_best_post_only_price(
+                client=client,
+                market_slug=match["market_slug"],
+                is_yes_side=match["is_yes_side"],
+                max_fighter_price=args.max_price,
+                improve_by_one_tick=improve_by_one_tick,
+                tick_size=args.tick_size,
+            )
+            print(
+                f"[Attempt {attempt}] {match['event_title']} | Fighter: {match['fighter']} | "
+                f"Slug: {match['market_slug']} | BBO (YES): {pricing['best_bid']}/{pricing['best_ask']} | "
+                f"Order: {pricing['side']} @ ${pricing['yes_limit_price']} "
+                f"(fighter=${pricing['fighter_price']}, qty={args.qty}, cap={cap_label})"
+            )
 
-        # 3. Place a passive maker order for 50 contracts
-        order = place_post_only_gtd_order(
-            client=client,
-            market_slug=match["market_slug"],
-            limit_price=yes_limit_price,
-            quantity=5,
-            expiration_ms=exp_ms,
-            side=side,
-        )
+            if dry_run:
+                print("[DRY RUN] Skipping order placement. Pass --live to submit.")
+                return
+
+            order = place_post_only_gtd_order(
+                client=client,
+                market_slug=match["market_slug"],
+                limit_price=pricing["yes_limit_price"],
+                quantity=args.qty,
+                expiration_ms=exp_ms,
+                side=pricing["side"],
+            )
+            if order is not None:
+                break
+            time.sleep(0.25)
 
         # 4. Check current order status via Orders v2
         if order and order.get("id"):
