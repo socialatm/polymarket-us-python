@@ -1,6 +1,7 @@
 """Post-only GTD limit order example using Polymarket US Orders v2."""
 
 import argparse
+import inspect
 import json
 import os
 import time
@@ -9,7 +10,19 @@ from datetime import datetime, timezone
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Any, Literal
 
-from polymarket_us import APIError, BadRequestError, NotFoundError, PolymarketUS
+import httpx
+
+from polymarket_us import (
+    APIConnectionError,
+    APIError,
+    APITimeoutError,
+    AuthenticationError,
+    BadRequestError,
+    NotFoundError,
+    PolymarketUS,
+)
+from polymarket_us.auth import create_auth_headers
+from polymarket_us.client import CORRELATION_ID_HEADER
 
 
 def find_fighter_market(
@@ -182,6 +195,56 @@ def _is_post_only_would_cross(err: APIError) -> bool:
     return err.body is not None and "POST_ONLY_WOULD_CROSS" in str(err.body)
 
 
+def _post_with_headers(
+    client: PolymarketUS,
+    path: str,
+    body: dict[str, Any],
+    headers: dict[str, str],
+) -> dict[str, Any]:
+    """Send an authenticated POST with custom headers, compatible with stock PyPI `polymarket-us`."""
+    if "headers" in inspect.signature(client.post).parameters:
+        result: dict[str, Any] = client.post(
+            path,
+            body=body,
+            headers=headers,
+            authenticated=True,
+        )
+        return result
+
+    # Fallback for stock PyPI `polymarket-us` builds whose `client.post()` lacks `headers=`
+    url = f"{client.api_base_url}{path}"
+    if not client.key_id or not client.secret_key:
+        raise AuthenticationError(
+            "API key credentials required for authenticated endpoints. "
+            "Provide key_id and secret_key when initializing the client.",
+            response=httpx.Response(401, request=httpx.Request("POST", url)),
+        )
+
+    correlation_id = str(uuid.uuid4())
+    request_headers = {
+        "Content-Type": "application/json",
+        "User-Agent": client._user_agent,
+        CORRELATION_ID_HEADER: correlation_id,
+        **headers,
+        **create_auth_headers(client.key_id, client.secret_key, "POST", path),
+    }
+    try:
+        response = client._http.request("POST", url, json=body, headers=request_headers)
+    except httpx.TimeoutException as exc:
+        raise APITimeoutError(
+            request=getattr(exc, "_request", None), request_id=correlation_id
+        ) from exc
+    except httpx.TransportError as exc:
+        raise APIConnectionError(
+            message=str(exc), request=getattr(exc, "_request", None), request_id=correlation_id
+        ) from exc
+
+    if response.is_success:
+        return response.json() if response.text else {}
+
+    client._handle_error_response(response, correlation_id)
+
+
 def place_post_only_gtd_order(
     client: PolymarketUS,
     market_slug: str,
@@ -212,11 +275,11 @@ def place_post_only_gtd_order(
     }
 
     try:
-        response: dict[str, Any] = client.post(
+        response = _post_with_headers(
+            client,
             "/v2/orders",
             body=payload,
             headers={"Idempotency-Key": idempotency_key},
-            authenticated=True,
         )
         executions = response.get("executions") or []
         latest_state = (
