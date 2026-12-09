@@ -325,14 +325,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--catalyst-utc",
-        default="2026-12-11T16:00:00Z",
-        help="Catalyst timestamp in ISO-8601 UTC (default: 2026-12-11T16:00:00Z).",
+        default=None,
+        help="Optional ISO-8601 UTC cutoff timestamp (default: use the event's startTime).",
     )
     parser.add_argument(
         "--buffer-minutes",
         type=int,
         default=30,
-        help="Minutes before catalyst when the GTD order expires (default: 30).",
+        help="Minutes before startTime/catalyst when the GTD order expires (default: 30).",
     )
     parser.add_argument(
         "--live",
@@ -342,15 +342,18 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _parse_utc_timestamp(raw: str) -> datetime:
+    """Parse an ISO-8601 timestamp string as a UTC-aware datetime."""
+    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def main() -> None:
     """Look up a fighter's MMA market and submit a post-only GTD limit order via Orders v2."""
     args = parse_args()
     env_live = os.environ.get("UFC_DRY_RUN", "1").lower() in {"0", "false", "no"}
     dry_run = not (args.live or env_live)
     improve_by_one_tick = not args.join
-    catalyst_dt = datetime.fromisoformat(args.catalyst_utc.replace("Z", "+00:00"))
-    if catalyst_dt.tzinfo is None:
-        catalyst_dt = catalyst_dt.replace(tzinfo=timezone.utc)
 
     with PolymarketUS(
         key_id=os.environ.get("POLYMARKET_KEY_ID"),  # UUID from polymarket.us/developer
@@ -361,8 +364,17 @@ def main() -> None:
         if not match:
             raise LookupError(f"No active MMA market found for fighter matching {args.fighter!r}.")
 
-        # 2. Set expiration before catalyst (e.g., Friday official weigh-ins)
+        # 2. Set expiration before event startTime (or custom --catalyst-utc override)
+        catalyst_raw = args.catalyst_utc or match.get("start_time")
+        if not catalyst_raw:
+            raise ValueError(
+                "Event has no startTime; pass --catalyst-utc explicitly (e.g. 2026-12-12T22:00:00Z)."
+            )
+        catalyst_dt = _parse_utc_timestamp(catalyst_raw)
         exp_ms = compute_gtd_expiration_ms(catalyst_dt, buffer_minutes=args.buffer_minutes)
+        exp_utc = datetime.fromtimestamp(exp_ms / 1000, tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
 
         # 3. Compute the best passive (post-only) price from live BBO, retrying if the book moves
         order: dict[str, Any] | None = None
@@ -380,7 +392,7 @@ def main() -> None:
                 f"[Attempt {attempt}] {match['event_title']} | Fighter: {match['fighter']} | "
                 f"Slug: {match['market_slug']} | BBO (YES): {pricing['best_bid']}/{pricing['best_ask']} | "
                 f"Order: {pricing['side']} @ ${pricing['yes_limit_price']} "
-                f"(fighter=${pricing['fighter_price']}, qty={args.qty}, cap={cap_label})"
+                f"(fighter=${pricing['fighter_price']}, qty={args.qty}, cap={cap_label}, gtd={exp_utc})"
             )
 
             if dry_run:
